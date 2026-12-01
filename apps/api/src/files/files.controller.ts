@@ -84,7 +84,7 @@ export class FilesController {
    */
   @Post('channels/:channelId/files')
   @Authorize(Action.FILE_UPLOAD, CHANNEL)
-  async upload(@Req() req: AuthenticatedRequest, @Query('confidential') confidential?: string) {
+  async upload(@Req() req: AuthenticatedRequest, @Query('confidential') confidential?: string, @Query('inline') inline?: string) {
     const raw = req.headers['x-file-name'];
     let name = 'file';
     if (typeof raw === 'string') {
@@ -95,7 +95,7 @@ export class FilesController {
       }
     }
     const body = await readRawBody(req as never, this.files.maxBytes);
-    return this.files.upload(req.principal!, req.authz!.resource, body, name, confidential === 'true');
+    return this.files.upload(req.principal!, req.authz!.resource, body, name, confidential === 'true', { listed: inline !== 'true' });
   }
 
   @Get('channels/:channelId/files')

@@ -13,6 +13,7 @@ import { CallCard } from '../calls/CallCard';
 import { PollCard } from '../polls/PollCard';
 import { DirectiveBar } from './Directive';
 import { AttachmentCard, E2eePollCard, isPollEvent, parseFile, parsePoll } from './E2eeContent';
+import { MessageImages } from './InlineImage';
 import { MessageBody } from './MessageBody';
 import { useDecrypted } from './useDecrypted';
 
@@ -85,6 +86,11 @@ export function Bubble({ m, channel, onOpenThread, showAuthor }: { m: Message; c
             <CallCard callId={m.callId} channel={channel} />
           ) : m.pollId ? (
             <PollCard pollId={m.pollId} channel={channel} />
+          ) : m.attachments && m.attachments.length > 0 && !plain.encrypted ? (
+            <div className="flex flex-col gap-2">
+              <MessageImages items={m.attachments} />
+              {plain.text && <MessageBody text={plain.text} />}
+            </div>
           ) : plain.text === null ? (
             <Skeleton className="h-4 w-40" />
           ) : e2eeFile ? (

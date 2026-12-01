@@ -11,6 +11,7 @@ import { getCrypto } from '../../e2ee/crypto';
 import { useMe } from '../../session/session';
 import type { PdfDoc } from '../files/pdf';
 import { PdfPage } from '../files/PdfPage';
+import { InlineImage, isInlineImage } from './InlineImage';
 import { decryptOptions, type Plain } from './useDecrypted';
 
 /**
@@ -55,6 +56,8 @@ export interface FileContent {
   size: number;
   blobId: string;
   file: EncryptedFileInfo;
+  /** Shown in «Файли» too (default), or a picture kept only in the chat. */
+  listed: boolean;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -68,7 +71,7 @@ export function parseFile(c: Record<string, unknown> | undefined): FileContent |
   const { mimetype, size } = c.info;
   const blobId = c.file.blobId;
   if (!name || typeof mimetype !== 'string' || !SAFE.includes(mimetype) || typeof size !== 'number' || typeof blobId !== 'string' || !UUID.test(blobId)) return null;
-  return { name, mimetype: mimetype as SafeType, size, blobId, file: c.file as unknown as EncryptedFileInfo };
+  return { name, mimetype: mimetype as SafeType, size, blobId, file: c.file as unknown as EncryptedFileInfo, listed: c.listed !== false };
 }
 
 export interface PollContent {
@@ -122,7 +125,8 @@ export function useSendContent(channel: Channel) {
 export function useSendEncryptedFile(channel: Channel) {
   const send = useSendContent(channel);
   return useMutation({
-    mutationFn: async (f: globalThis.File) => {
+    mutationFn: async (input: globalThis.File | { file: globalThis.File; listed: boolean }) => {
+      const { file: f, listed } = input instanceof globalThis.File ? { file: input, listed: true } : input;
       if (f.size > MAX_E2EE_MB * 1024 * 1024) throw new Error('too-large');
       const bytes = new Uint8Array(await f.arrayBuffer());
       const type = sniffSafeType(bytes);
@@ -135,6 +139,8 @@ export function useSendEncryptedFile(channel: Channel) {
         body: f.name.slice(0, 200) || 'file',
         info: { mimetype: type, size: bytes.length },
         file: { ...info, blobId: blob.blobId },
+        // «Лише в чаті»: the picture stays out of the room's file list on every device.
+        ...(listed ? {} : { listed: false }),
       });
     },
   });
@@ -156,21 +162,28 @@ export function safeName(name: string, type: SafeType): string {
 
 type Opened = { kind: 'image'; url: string } | { kind: 'pdf'; doc: PdfDoc } | { kind: 'text'; text: string };
 
-/** An encrypted attachment: fetched and decrypted on demand, checked, then shown in a sandboxed viewer. */
+/** Fetches the ciphertext of an attachment, decrypts it here and checks that the bytes are what the message claims. */
+export async function loadEncrypted(channelId: string, f: FileContent): Promise<Uint8Array> {
+  const { decryptAttachment } = await import('@puet/e2ee');
+  const { bytes: cipher } = await apiBytes(`/channels/${channelId}/blobs/${f.blobId}`);
+  const plain = await decryptAttachment(cipher, f.file);
+  if (sniffSafeType(plain) !== f.mimetype) throw new Error('type');
+  return plain;
+}
+
+/** An encrypted attachment: pictures are shown in the bubble, other files open in a sandboxed viewer. */
 export function AttachmentCard({ channelId, f }: { channelId: string; f: FileContent }) {
+  if (isInlineImage(f.mimetype)) return <InlineImage name={f.name} loadKey={f.blobId} load={() => loadEncrypted(channelId, f)} />;
+  return <FileCard channelId={channelId} f={f} />;
+}
+
+function FileCard({ channelId, f }: { channelId: string; f: FileContent }) {
   const { t, i18n } = useTranslation();
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [opened, setOpened] = useState<Opened | null>(null);
   const [page, setPage] = useState(1);
   const load = useMutation({
-    mutationFn: async () => {
-      const { decryptAttachment } = await import('@puet/e2ee');
-      const { bytes: cipher } = await apiBytes(`/channels/${channelId}/blobs/${f.blobId}`);
-      const plain = await decryptAttachment(cipher, f.file);
-      // The bytes must be what the message claims, and on the allowlist.
-      if (sniffSafeType(plain) !== f.mimetype) throw new Error('type');
-      return plain;
-    },
+    mutationFn: () => loadEncrypted(channelId, f),
   });
   useEffect(() => () => (opened?.kind === 'image' ? URL.revokeObjectURL(opened.url) : undefined), [opened]);
 

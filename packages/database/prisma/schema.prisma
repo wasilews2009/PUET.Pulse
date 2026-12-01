@@ -1043,6 +1043,9 @@ model FileObject {
   outline      Json?
   /// DLP view-only: no download, no print, no copy; watermarked rendering.
   confidential Boolean        @default(false)
+  /// false: a picture shown only inside its chat message, not in the channel's file list.
+  /// Such a file is reachable only while its message exists (resolver).
+  listed       Boolean        @default(true)
   createdAt    DateTime       @default(now()) @map("created_at")
 
   tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Restrict)
@@ -1056,6 +1059,7 @@ model FileObject {
   approvals   ApprovalRoute[]
 
   @@index([tenantId, channelId])
+  @@index([messageId])
   @@index([scanStatus, createdAt])
   @@map("file_objects")
 }

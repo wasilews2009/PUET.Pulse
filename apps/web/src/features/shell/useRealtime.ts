@@ -39,6 +39,8 @@ export function useRealtime() {
     const onMembers = (e: { channelId: string }) => void qc.invalidateQueries({ queryKey: keys.members(e.channelId) });
     const onFile = (e: { channelId: string | null; fileId: string }) => {
       if (e.channelId) void qc.invalidateQueries({ queryKey: keys.files(e.channelId) });
+      // Pictures inside messages show their scan result as soon as it is known.
+      if (e.channelId) void qc.invalidateQueries({ queryKey: ['messages', e.channelId] });
       void qc.invalidateQueries({ queryKey: keys.file(e.fileId) });
     };
     const onSigned = (e: { fileId: string }) => {

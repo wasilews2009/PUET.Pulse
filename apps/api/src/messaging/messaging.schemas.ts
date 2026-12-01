@@ -3,6 +3,8 @@ import { z } from 'zod';
 /** Opaque ciphertext from vodozemac, base64. 256 KiB is far above any text message. */
 const MAX_CIPHERTEXT_B64 = 350_000;
 export const MAX_BODY = 20_000;
+/** Pictures per message. */
+export const MAX_ATTACHMENTS = 10;
 export const ALLOWED_TTL = [3600, 86_400, 604_800] as const;
 
 const base64 = z
@@ -25,10 +27,18 @@ export const sendMessageInput = z
     threadRootId: z.string().uuid().optional(),
     /** Directive: members confirm they have read it. Moderators only. */
     requiresAck: z.boolean().optional(),
+    /** Pictures uploaded by the sender to this channel, shown inside the message (official channels). */
+    attachmentIds: z.array(z.string().uuid()).min(1).max(MAX_ATTACHMENTS).optional(),
   })
   .strict()
-  .refine((m) => (m.body === undefined) !== (m.ciphertext === undefined), {
+  .refine((m) => !(m.body !== undefined && m.ciphertext !== undefined), {
     message: 'exactly one of body or ciphertext is required',
+  })
+  .refine((m) => m.body !== undefined || m.ciphertext !== undefined || m.attachmentIds !== undefined, {
+    message: 'exactly one of body or ciphertext is required',
+  })
+  .refine((m) => m.attachmentIds === undefined || (m.ciphertext === undefined && new Set(m.attachmentIds).size === m.attachmentIds.length), {
+    message: 'attachments go with plaintext messages, each once',
   })
   .refine((m) => m.ciphertext === undefined || (m.scheme !== undefined && m.senderDeviceId !== undefined), {
     message: 'ciphertext requires scheme and senderDeviceId',

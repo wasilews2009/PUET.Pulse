@@ -42,6 +42,9 @@ export function sniffType(body: Buffer): SniffedType | null {
 /** Types the built-in viewer renders inline. Everything else is download-only. */
 export const VIEWABLE_TYPES: ReadonlySet<string> = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 
+/** Pictures that a chat message may show inline (and keep out of the file list). Same list as the DB constraint. */
+export const INLINE_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
 /** A display name safe for storage and Content-Disposition: no paths, controls or bidi overrides. */
 export function safeFileName(raw: string): string {
   const name = raw

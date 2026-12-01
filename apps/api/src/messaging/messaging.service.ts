@@ -9,6 +9,7 @@ import { NotificationService } from '../notifications/notification.service';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { REALTIME_BUS, type RealtimeBus } from '../realtime/realtime.bus';
+import { INLINE_IMAGE_TYPES } from '../files/file-types';
 import type { EditMessageInput, SendMessageInput } from './messaging.schemas';
 
 export const messageSelect = {
@@ -28,6 +29,10 @@ export const messageSelect = {
   deletedAt: true,
   poll: { select: { id: true } },
   call: { select: { id: true } },
+  attachments: {
+    select: { id: true, fileName: true, mimeType: true, sizeBytes: true, listed: true, scanStatus: true, cdrStatus: true, servedSha256: true, createdAt: true },
+    orderBy: { createdAt: 'asc' },
+  },
 } as const;
 type MessageRow = Prisma.MessageGetPayload<{ select: typeof messageSelect }>;
 
@@ -48,10 +53,22 @@ export interface MessageDto {
   pollId: string | null;
   /** The call this message shows, if any (Phase 7). */
   callId: string | null;
+  /** Pictures shown inside the message (official channels); empty once it is deleted. */
+  attachments: MessageAttachmentDto[];
   createdAt: string;
   editedAt: string | null;
   expiresAt: string | null;
   deleted: boolean;
+}
+
+export interface MessageAttachmentDto {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  /** Also in the channel's file list («Файли»), or only in this message. */
+  listed: boolean;
+  status: 'PENDING' | 'READY' | 'REJECTED';
 }
 
 export function toDto(m: MessageRow): MessageDto {
@@ -68,6 +85,16 @@ export function toDto(m: MessageRow): MessageDto {
     requiresAck: m.requiresAck,
     pollId: m.poll?.id ?? null,
     callId: m.call?.id ?? null,
+    attachments: m.deletedAt
+      ? []
+      : m.attachments.map((a) => ({
+          id: a.id,
+          fileName: a.fileName,
+          mimeType: a.mimeType,
+          sizeBytes: Number(a.sizeBytes),
+          listed: a.listed,
+          status: a.scanStatus === 'PENDING' ? 'PENDING' : a.scanStatus === 'CLEAN' && a.servedSha256 ? 'READY' : 'REJECTED',
+        })),
     createdAt: m.createdAt.toISOString(),
     editedAt: m.editedAt?.toISOString() ?? null,
     expiresAt: m.expiresAt?.toISOString() ?? null,
@@ -274,12 +301,15 @@ export class MessagingService {
         return toDto(existing);
       }
     }
+    // After the retry check: a retried send finds its pictures already attached to itself.
+    if (input.attachmentIds) await this.checkAttachments(principal, channel, row.e2eeMode, input.attachmentIds);
 
     const now = new Date();
     const isPriority = row.type === ChannelType.EMERGENCY || row.orgUnit?.bypassesQuietHours === true;
     let created: MessageRow;
     try {
-      created = await this.prisma.message.create({
+      created = await this.prisma.$transaction(async (tx) => {
+        const msg = await tx.message.create({
         data: {
           channelId,
           senderId: principal.userId,
@@ -293,7 +323,17 @@ export class MessagingService {
           requiresAck: input.requiresAck ?? false,
           expiresAt: row.messageTtlSeconds ? new Date(now.getTime() + row.messageTtlSeconds * 1000) : null,
         },
-        select: messageSelect,
+        select: { id: true },
+        });
+        if (input.attachmentIds) {
+          // Compare-and-set: a picture joins exactly one message (a DB trigger checks channel and uploader too).
+          const linked = await tx.fileObject.updateMany({
+            where: { id: { in: input.attachmentIds }, channelId, tenantId: channel.tenantId, uploaderId: principal.userId, messageId: null },
+            data: { messageId: msg.id },
+          });
+          if (linked.count !== input.attachmentIds.length) throw new BadRequestException('Unknown attachment');
+        }
+        return tx.message.findUniqueOrThrow({ where: { id: msg.id }, select: messageSelect });
       });
     } catch (e) {
       // Concurrent retry with the same clientMessageId.
@@ -602,6 +642,23 @@ export class MessagingService {
   }
 
   // ───────────────────────────── Helpers ─────────────────────────────
+
+  /**
+   * Pictures in a message: official (DISABLED) channels only, uploaded by the sender
+   * to this very channel and not yet attached anywhere. Encrypted rooms send
+   * pictures as encrypted blobs inside the Megolm message instead.
+   */
+  private async checkAttachments(principal: Principal, channel: Resource, mode: string, ids: string[]) {
+    if (mode !== E2eeMode.DISABLED) throw new BadRequestException('This channel uses encrypted attachments');
+    const rows = await this.prisma.fileObject.findMany({
+      where: { id: { in: ids }, channelId: channel.id!, tenantId: channel.tenantId, uploaderId: principal.userId, messageId: null },
+      select: { mimeType: true, confidential: true },
+    });
+    // IDOR: someone else's file, another channel's file, an attached one or an unknown id all look the same.
+    if (rows.length !== ids.length || rows.some((r) => !INLINE_IMAGE_TYPES.has(r.mimeType) || r.confidential)) {
+      throw new BadRequestException('Unknown attachment');
+    }
+  }
 
   private checkPayloadMode(mode: string, input: SendMessageInput) {
     if (mode === E2eeMode.MANDATORY && input.ciphertext === undefined) {

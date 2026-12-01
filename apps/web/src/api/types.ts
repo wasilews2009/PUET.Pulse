@@ -78,11 +78,23 @@ export interface Message {
   pollId?: string | null;
   /** The call this message shows (Phase 7). */
   callId?: string | null;
+  /** Pictures shown inside the message (official channels). */
+  attachments?: MessageAttachment[];
   createdAt: string;
   editedAt: string | null;
   expiresAt: string | null;
   deleted: boolean;
   replyCount?: number;
+}
+
+export interface MessageAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  /** Also in the channel's «Файли», or only in this message. */
+  listed: boolean;
+  status: 'PENDING' | 'READY' | 'REJECTED';
 }
 
 export interface Poll {
