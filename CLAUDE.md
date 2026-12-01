@@ -405,6 +405,19 @@ the same rules. Evaluation order, first deny wins, default deny:
   empty preload, navigation allowlist, permissions only for calls and
   notifications of the configured origin.
 
+**Pictures and emoji in messages**
+
+- Official (`DISABLED`) channels: pictures are normal uploads (quarantine, ClamAV),
+  then `attachmentIds` on the message link them (`file_objects.message_id`, set
+  once, same channel, own upload: service + DB trigger). `?inline=true` makes
+  `listed = false` («лише в чаті»): PNG / JPEG / WebP only (DB constraint), not
+  in `GET /channels/:id/files`, reachable only while its message exists (resolver).
+- Encrypted rooms: pictures are encrypted blobs (`puet.file`, `listed: false` for
+  «лише в чаті»); the Files tab lists the others from decrypted history on the device.
+- The client shows pictures only as blob: `<img>` after sniffing PNG / JPEG / WebP.
+- Emoji picker: frimousse with Emojibase data served from `/emoji` (vite plugin),
+  never a CDN.
+
 **Phone notifications and the icon badge (Web Push)**
 
 - `src/push`: VAPID Web Push through the audited `web-push` library (payload

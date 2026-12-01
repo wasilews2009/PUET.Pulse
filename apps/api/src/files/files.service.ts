@@ -17,7 +17,7 @@ import { APP_CONFIG, type AppConfig } from '../config/config';
 import { currentRecipients } from '../messaging/messaging.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { REALTIME_BUS, type RealtimeBus } from '../realtime/realtime.bus';
-import { contentDisposition, safeFileName, sniffType, VIEWABLE_TYPES } from './file-types';
+import { contentDisposition, INLINE_IMAGE_TYPES, safeFileName, sniffType, VIEWABLE_TYPES } from './file-types';
 import { MALWARE_SCANNER, type MalwareScanner } from './malware-scanner';
 import { OBJECT_STORE, type ObjectStore } from './object-store';
 import { PdfRejectedError, sanitizePdf, type OutlineEntry } from './pdf-sanitizer';
@@ -179,7 +179,12 @@ export class FilesService {
     return this.config.files.maxBytes;
   }
 
-  async upload(principal: Principal, channel: Resource, body: Buffer, rawName: string, confidential: boolean) {
+  /**
+   * `listed: false` is a picture shown only inside a chat message (official channels):
+   * scanned like every upload, but left out of the channel's file list.
+   */
+  async upload(principal: Principal, channel: Resource, body: Buffer, rawName: string, confidential: boolean, opts: { listed?: boolean } = {}) {
+    const listed = opts.listed ?? true;
     if (channel.e2eeMode === E2eeMode.MANDATORY) {
       // The server cannot scan or sanitize client-encrypted bytes; plaintext would break the E2EE promise.
       throw new BadRequestException('Attachments are not available in end-to-end encrypted channels yet');
@@ -189,6 +194,11 @@ export class FilesService {
     const mimeType = sniffType(body);
     if (!mimeType) throw new UnsupportedMediaTypeException('This file type is not allowed');
     if (confidential && mimeType !== 'application/pdf') throw new BadRequestException('Only PDF documents can be confidential');
+    if (!listed) {
+      // Encrypted rooms send pictures as encrypted blobs; only official channels keep server-side pictures.
+      if (channel.e2eeMode !== E2eeMode.DISABLED) throw new BadRequestException('Use an encrypted attachment in this channel');
+      if (!INLINE_IMAGE_TYPES.has(mimeType) || confidential) throw new UnsupportedMediaTypeException('Only pictures can be shown in chat only');
+    }
 
     const id = randomUUID();
     const storageKey = `${channel.tenantId}/${id}`;
@@ -205,6 +215,7 @@ export class FilesService {
         sha256: sha256(body),
         storageKey,
         confidential,
+        listed,
         cdrStatus: mimeType === 'application/pdf' ? 'PENDING' : 'NOT_REQUIRED',
       },
     });
@@ -215,7 +226,7 @@ export class FilesService {
       resourceType: 'file',
       resourceId: id,
       outcome: 'SUCCESS',
-      metadata: { channelId: channel.id, mimeType, sizeBytes: body.length, confidential },
+      metadata: { channelId: channel.id, mimeType, sizeBytes: body.length, confidential, listed },
     });
     if (this.config.files.scanInline) {
       void this.process(id).catch((e: unknown) => this.logger.warn(`file processing deferred: ${(e as Error).message}`));
@@ -343,7 +354,8 @@ export class FilesService {
 
   async listChannel(channel: Resource, limit = 100) {
     const rows = await this.prisma.fileObject.findMany({
-      where: { channelId: channel.id!, tenantId: channel.tenantId },
+      // Pictures sent «only in chat» stay out of the list.
+      where: { channelId: channel.id!, tenantId: channel.tenantId, listed: true },
       orderBy: { createdAt: 'desc' },
       take: limit,
     });

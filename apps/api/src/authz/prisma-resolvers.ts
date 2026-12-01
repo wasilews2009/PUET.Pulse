@@ -108,9 +108,11 @@ export class ChannelScopedResolver implements ResourceResolver {
     } else {
       const file = await this.prisma.fileObject.findUnique({
         where: { id },
-        select: { tenantId: true, uploaderId: true, confidential: true, channel: { select: channelSelect } },
+        select: { tenantId: true, uploaderId: true, confidential: true, listed: true, message: { select: { deletedAt: true } }, channel: { select: channelSelect } },
       });
       if (!file || !file.channel || file.channel.tenantId !== file.tenantId) return null;
+      // A picture sent «only in chat» lives as long as its message: unsent, deleted or purged means gone.
+      if (!file.listed && (!file.message || file.message.deletedAt)) return null;
       channel = file.channel;
       ownerId = file.uploaderId;
       confidential = file.confidential;

@@ -1,11 +1,14 @@
 import { DownloadSimple, Eye, File, FilePdf, FileImage, FileText, Lock, ShareFat, ShieldCheck, Spinner, Warning } from '@phosphor-icons/react';
-import { useMutation } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useMutation, useQueries } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { API_BASE, ApiError, api } from '../../api/client';
-import { useCard, useChannels, useFiles } from '../../api/queries';
-import type { Channel, FileItem } from '../../api/types';
+import { useCard, useChannels, useFiles, useMessages } from '../../api/queries';
+import type { Channel, FileItem, Message } from '../../api/types';
+import { useMe } from '../../session/session';
+import { AttachmentCard, parseFile, type FileContent } from '../chat/E2eeContent';
+import { decryptOptions } from '../chat/useDecrypted';
 import { Badge, Dialog, EmptyState, InlineError, Skeleton, formatBytes, formatDateTime } from '../../components/ui';
 import { pick } from '../../i18n';
 import { channelName } from '../chat/channel-utils';
@@ -143,9 +146,45 @@ function Row({ f, channel }: { f: FileItem; channel: Channel }) {
   );
 }
 
+/**
+ * Files of an encrypted room: the server cannot list them (it never sees the
+ * key or the name), so they are read from the decrypted history on this device.
+ * Pictures sent «лише в чаті» are left out.
+ */
+function EncryptedFiles({ channel, onCount }: { channel: Channel; onCount: (n: number) => void }) {
+  const { t, i18n } = useTranslation();
+  const me = useMe();
+  const history = useMessages(channel.id, null);
+  const sealed = (history.data?.pages.flat() ?? []).filter((m) => m.ciphertext && !m.deleted);
+  const decrypted = useQueries({ queries: sealed.map((m) => decryptOptions(m, me.userId)) });
+  const items = sealed
+    .map((m, i) => ({ m, f: parseFile(decrypted[i]?.data?.content) }))
+    .filter((x): x is { m: Message; f: FileContent } => !!x.f && x.f.listed);
+  useEffect(() => onCount(items.length), [items.length, onCount]);
+  if (items.length === 0) return null;
+  return (
+    <section className="mb-4 flex flex-col gap-2">
+      <h4 className="flex items-center gap-1 caption-3 text-muted">
+        <Lock size={14} aria-hidden="true" />
+        {t('files.encryptedTitle')}
+      </h4>
+      <ul className="flex flex-col gap-2">
+        {items.map(({ m, f }) => (
+          <li key={m.id} className="flex flex-col gap-1 rounded-xl border border-line bg-surface px-4 py-3">
+            <AttachmentCard channelId={channel.id} f={f} />
+            <span className="caption-5 text-muted">{formatDateTime(m.createdAt, i18n.language)}</span>
+          </li>
+        ))}
+      </ul>
+      {history.hasNextPage && <p className="caption-5 text-muted">{t('files.encryptedHint')}</p>}
+    </section>
+  );
+}
+
 export function FileList({ channel }: { channel: Channel }) {
   const { t } = useTranslation();
   const files = useFiles(channel.id);
+  const [sealedCount, setSealedCount] = useState(0);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
       <h3 className="sr-only">{t('files.title')}</h3>
@@ -157,7 +196,8 @@ export function FileList({ channel }: { channel: Channel }) {
         </div>
       )}
       {files.isError && <InlineError>{t('app.error')}</InlineError>}
-      {files.data?.length === 0 && <EmptyState icon={<File size={28} />} title={t('files.empty')} hint={t('files.emptyHint')} />}
+      {channel.e2eeMode !== 'DISABLED' && <EncryptedFiles channel={channel} onCount={setSealedCount} />}
+      {files.data?.length === 0 && sealedCount === 0 && <EmptyState icon={<File size={28} />} title={t('files.empty')} hint={t('files.emptyHint')} />}
       <ul className="flex flex-col gap-2">
         {files.data?.map((f) => (
           <Row key={f.id} f={f} channel={channel} />
