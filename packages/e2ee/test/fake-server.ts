@@ -10,7 +10,7 @@ export class FakeKeyServer {
   fallback = new Map<string, Map<string, unknown>>();
   cross = new Map<string, Record<string, unknown>>(); // `${user}|${usage}`
   inbox = new Map<string, { type: string; sender: string; content: unknown }[]>();
-  backups: { version: string; auth_data: Record<string, unknown>; rooms: Record<string, { sessions: Record<string, unknown> }> }[] = [];
+  backups: { user: string; version: string; auth_data: Record<string, unknown>; rooms: Record<string, { sessions: Record<string, unknown> }> }[] = [];
   secrets = new Map<string, unknown>();
 
   transport(userMx: string, deviceId: string): E2eeTransport {
@@ -107,15 +107,17 @@ export class FakeKeyServer {
       async createBackupVersion(body) {
         const b = JSON.parse(body) as { auth_data: Record<string, unknown> };
         const version = String(s.backups.length + 1);
-        s.backups.push({ version, auth_data: b.auth_data, rooms: {} });
+        s.backups.push({ user: userMx, version, auth_data: b.auth_data, rooms: {} });
         return { version };
       },
       async currentBackupVersion() {
-        const b = s.backups.at(-1);
+        const b = s.backups.filter((x) => x.user === userMx).at(-1);
         return b ? { version: b.version, auth_data: b.auth_data } : null;
       },
       async putBackupKeys(version, body) {
-        const b = s.backups.find((x) => x.version === version)!;
+        const b = s.backups.filter((x) => x.user === userMx).at(-1);
+        // Like the API: only the current version accepts keys (403 otherwise).
+        if (!b || b.version !== version) throw new Error('E2EE request PUT /e2ee/room_keys/keys failed with 403');
         const rooms = (JSON.parse(body) as { rooms: Record<string, { sessions: Record<string, unknown> }> }).rooms;
         for (const [r, { sessions }] of Object.entries(rooms)) Object.assign((b.rooms[r] ??= { sessions: {} }).sessions, sessions);
         return JSON.stringify({ etag: '1', count: 1 });

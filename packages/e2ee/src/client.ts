@@ -34,6 +34,30 @@ export interface DecryptedMessage {
   verified: boolean;
 }
 
+/** What the key backup looks like from this device. */
+export interface BackupStatus {
+  /** A backup exists on the server (made on any of the person's devices). */
+  exists: boolean;
+  /** This device holds the key of the current backup and uploads new room keys to it. */
+  active: boolean;
+  /** Room keys stored on this device, and how many of them are already in the backup. */
+  totalKeys: number;
+  backedUpKeys: number;
+}
+
+export type BackupErrorCode = 'no_backup' | 'wrong_passphrase' | 'replaced' | 'mismatch';
+
+/** A key-backup failure the UI can explain (wrong passphrase, backup replaced on another device, ...). */
+export class BackupError extends Error {
+  constructor(
+    readonly code: BackupErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'BackupError';
+  }
+}
+
 export interface PulseCryptoOptions {
   /** User UUID and server name: the E2EE id is "@<uuid>:<serverName>". */
   userId: string;
@@ -77,6 +101,7 @@ export class PulseCrypto {
     // queued to-device messages before the first encrypt or decrypt.
     await machine.markAllTrackedUsersAsDirty();
     await client.sync();
+    await client.resumeBackup();
     return client;
   }
 
@@ -112,6 +137,8 @@ export class PulseCrypto {
     );
     this.since = res.next_batch;
     await this.flush();
+    // Room keys that just arrived go to the backup too, so other devices can restore them.
+    await this.backupNow();
   }
 
   /**
@@ -134,6 +161,7 @@ export class PulseCrypto {
 
     const encrypted = await this.machine.encryptRoomEvent(room, MESSAGE_TYPE, JSON.stringify(content));
     await this.flush();
+    await this.backupNow();
     return { ciphertext: b64encode(encrypted), scheme: 'MEGOLM' };
   }
 
@@ -170,8 +198,15 @@ export class PulseCrypto {
    * Creates a server-side key backup. Room keys are encrypted to a fresh backup
    * key pair; the private half is wrapped under the master passphrase on this
    * device and stored as an opaque secret.
+   *
+   * Also the way out when the passphrase is forgotten: a new backup replaces the
+   * old one (which nobody can open any more) and is filled with every room key
+   * this device holds. Other devices then restore with the new passphrase.
    */
   async enableBackup(passphrase: string): Promise<string> {
+    // Forget the previous backup's key and "already backed up" marks, so every
+    // room key is uploaded to the new version.
+    await this.machine.disableBackup();
     const key = sdk.BackupDecryptionKey.createRandomKey();
     const publicKey = key.megolmV1PublicKey.publicKeyBase64;
     const { version } = await this.transport.createBackupVersion(
@@ -185,25 +220,73 @@ export class PulseCrypto {
     return version;
   }
 
-  /** Uploads room keys that are not in the backup yet. */
+  /**
+   * Uploads room keys that are not in the backup yet. Best effort: when another
+   * device replaced the backup, this device stops uploading to the old one.
+   */
   async backupNow(): Promise<void> {
-    for (let i = 0; i < 20; i++) {
-      const req = await this.machine.backupRoomKeys();
-      if (!req) return;
-      await this.send(req);
+    if (!(await this.machine.isBackupEnabled())) return;
+    try {
+      for (let i = 0; i < 50; i++) {
+        const req = await this.machine.backupRoomKeys();
+        if (!req) return;
+        await this.send(req);
+      }
+    } catch {
+      await this.resumeBackup();
+    }
+  }
+
+  async backupStatus(): Promise<BackupStatus> {
+    const current = await this.transport.currentBackupVersion();
+    const keys = await this.machine.getBackupKeys();
+    const counts = await this.machine.roomKeyCounts();
+    const active = !!current && keys.backupVersion === current.version && (await this.machine.isBackupEnabled());
+    return { exists: !!current, active, totalKeys: counts.total, backedUpKeys: counts.backedUp };
+  }
+
+  /**
+   * After a reload the machine keeps the backup key but not the "enabled" state:
+   * turn uploads back on if the key still matches the server's current backup,
+   * or drop it when the backup was replaced on another device.
+   */
+  private async resumeBackup(): Promise<void> {
+    try {
+      const keys = await this.machine.getBackupKeys();
+      const key = keys.decryptionKey;
+      const version = keys.backupVersion;
+      if (!key || !version) return;
+      const current = await this.transport.currentBackupVersion();
+      const publicKey = key.megolmV1PublicKey.publicKeyBase64;
+      if (current && current.version === version && current.auth_data.public_key === publicKey) {
+        if (!(await this.machine.isBackupEnabled())) {
+          await this.machine.enableBackupV1(publicKey, version);
+          await this.backupNow();
+        }
+      } else {
+        await this.machine.disableBackup();
+      }
+    } catch {
+      // The backup is a convenience: never block encryption or decryption on it.
     }
   }
 
   /** On a new device: unwraps the backup key with the passphrase and imports every backed-up room key. */
   async restoreBackup(passphrase: string): Promise<number> {
     const wrapped = (await this.transport.getSecret(BACKUP_SECRET)) as WrappedSecret | null;
-    if (!wrapped) throw new Error('No key backup');
-    const { key: keyB64, version } = JSON.parse(await unwrapSecret(wrapped, passphrase)) as { key: string; version: string };
     const current = await this.transport.currentBackupVersion();
-    if (!current || current.version !== version) throw new Error('The key backup was replaced; use its new passphrase');
+    if (!wrapped || !current) throw new BackupError('no_backup', 'No key backup');
+    let plain: string;
+    try {
+      plain = await unwrapSecret(wrapped, passphrase);
+    } catch {
+      throw new BackupError('wrong_passphrase', 'Wrong passphrase or damaged backup');
+    }
+    const { key: keyB64, version } = JSON.parse(plain) as { key: string; version: string };
+    if (current.version !== version) throw new BackupError('replaced', 'The key backup was replaced; use its new passphrase');
 
     const key = sdk.BackupDecryptionKey.fromBase64(keyB64);
-    if (current.auth_data.public_key !== key.megolmV1PublicKey.publicKeyBase64) throw new Error('Backup key mismatch');
+    if (current.auth_data.public_key !== key.megolmV1PublicKey.publicKeyBase64) throw new BackupError('mismatch', 'Backup key mismatch');
 
     const body = JSON.parse(await this.transport.getBackupKeys(version)) as {
       rooms: Record<string, { sessions: Record<string, { session_data: { ephemeral: string; mac: string; ciphertext: string } }> }>;
@@ -220,6 +303,8 @@ export class PulseCrypto {
     const result = await this.machine.importBackedUpRoomKeys(byRoom, () => undefined, version);
     await this.machine.saveBackupDecryptionKey(key, version);
     await this.machine.enableBackupV1(key.megolmV1PublicKey.publicKeyBase64, version);
+    // Keys only this device had join the backup as well.
+    await this.backupNow();
     return result.importedCount;
   }
 
