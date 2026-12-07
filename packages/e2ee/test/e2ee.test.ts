@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PulseCrypto, unwrapSecret, wrapSecret } from '../src';
+import { BackupError, PulseCrypto, unwrapSecret, wrapSecret } from '../src';
 import { FakeKeyServer } from './fake-server';
 
 const SERVER = 'pulse.test';
@@ -90,6 +90,70 @@ describe('end-to-end encryption (vodozemac Olm / Megolm)', () => {
 
     // The server holds only wrapped key material.
     expect(JSON.stringify([...server.secrets.values()])).not.toContain('correct horse');
+  });
+
+  it('forgotten passphrase: the phone that still holds the keys makes a new backup; the laptop restores with the new phrase', async () => {
+    const server = new FakeKeyServer();
+    const alice = await client(server, ALICE, dev(1));
+    const phone = await client(server, BOB, dev(2));
+    const first = await alice.encrypt(CHANNEL, [ALICE, BOB], { body: 'before the laptop existed' });
+    await phone.sync();
+    await phone.enableBackup('the phrase Bob forgot');
+
+    // The laptop is a new device: it never received the room key.
+    const laptop = await client(server, BOB, dev(4));
+    const msg = { id: 'm1', channelId: CHANNEL, senderId: ALICE, createdAt: new Date().toISOString(), ciphertext: first.ciphertext };
+    await expect(laptop.decrypt(msg)).rejects.toThrow();
+    await expect(laptop.restoreBackup('a guess that is wrong')).rejects.toMatchObject({ code: 'wrong_passphrase' });
+
+    // Bob replaces the backup from the phone with a new phrase.
+    await phone.enableBackup('a brand new master phrase');
+    expect(await phone.backupStatus()).toMatchObject({ exists: true, active: true });
+    const status = await phone.backupStatus();
+    expect(status.backedUpKeys).toBe(status.totalKeys);
+
+    await expect(laptop.restoreBackup('the phrase Bob forgot')).rejects.toBeInstanceOf(BackupError);
+    expect(await laptop.restoreBackup('a brand new master phrase')).toBeGreaterThan(0);
+    expect((await laptop.decrypt(msg)).content.body).toBe('before the laptop existed');
+    expect((await laptop.backupStatus()).active).toBe(true);
+  });
+
+  it('key backup: room keys that arrive after the backup was turned on are uploaded automatically', async () => {
+    const server = new FakeKeyServer();
+    const alice = await client(server, ALICE, dev(1));
+    const phone = await client(server, BOB, dev(2));
+    await alice.encrypt(CHANNEL, [ALICE, BOB], { body: 'first' });
+    await phone.sync();
+    await phone.enableBackup('correct horse battery staple');
+
+    await alice.rotate(CHANNEL); // a new Megolm session, unknown to the backup
+    const later = await alice.encrypt(CHANNEL, [ALICE, BOB], { body: 'sent after the backup' });
+    await phone.sync();
+    const own = await phone.encrypt(CHANNEL, [ALICE, BOB], { body: 'written on the phone' });
+
+    const laptop = await client(server, BOB, dev(4));
+    await laptop.restoreBackup('correct horse battery staple');
+    const at = new Date().toISOString();
+    expect((await laptop.decrypt({ id: 'm2', channelId: CHANNEL, senderId: ALICE, createdAt: at, ciphertext: later.ciphertext })).content.body).toBe('sent after the backup');
+    expect((await laptop.decrypt({ id: 'm3', channelId: CHANNEL, senderId: BOB, createdAt: at, ciphertext: own.ciphertext })).content.body).toBe('written on the phone');
+  });
+
+  it('key backup: a device whose backup was replaced elsewhere stops uploading to the old version', async () => {
+    const server = new FakeKeyServer();
+    const alice = await client(server, ALICE, dev(1));
+    const phone = await client(server, BOB, dev(2));
+    const laptop = await client(server, BOB, dev(4));
+    await alice.encrypt(CHANNEL, [ALICE, BOB], { body: 'hello' });
+    await phone.sync();
+    await laptop.sync();
+    await laptop.enableBackup('the laptop phrase!!');
+    await phone.enableBackup('the phone phrase wins');
+
+    await alice.rotate(CHANNEL);
+    await alice.encrypt(CHANNEL, [ALICE, BOB], { body: 'new session' });
+    await laptop.sync(); // its upload to the old version is refused: it lets the backup go
+    expect(await laptop.backupStatus()).toMatchObject({ exists: true, active: false });
+    expect((await phone.backupStatus()).active).toBe(true);
   });
 
   it('QR verification marks the other device as verified', async () => {

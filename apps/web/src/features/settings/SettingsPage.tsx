@@ -166,45 +166,166 @@ function CertificatesCard() {
   );
 }
 
-function E2eeCard() {
+type BackupFailure = 'wrong_passphrase' | 'replaced' | 'no_backup' | 'mismatch' | 'other';
+const failureOf = (e: unknown): BackupFailure =>
+  e instanceof Error && 'code' in e && typeof e.code === 'string' && ['wrong_passphrase', 'replaced', 'no_backup', 'mismatch'].includes(e.code)
+    ? (e.code as BackupFailure)
+    : 'other';
+
+const MIN_PASSPHRASE = 12;
+
+/** A new backup under a new master passphrase (first time, change, or "I forgot the old one"). */
+function NewBackupForm({ replacing, onDone }: { replacing: boolean; onDone: () => void }) {
   const { t } = useTranslation();
   const me = useMe();
   const [pass, setPass] = useState('');
-  const devices = useQuery({ queryKey: ['devices'], queryFn: () => api<{ id: string; label: string; createdAt: string; verifiedAt: string | null }[]>('/e2ee/devices') });
-  const backup = useQuery({ queryKey: ['backup-version'], queryFn: () => api<{ version: string } | null>('/e2ee/room_keys/version').catch(() => null) });
-  const enable = useMutation({
+  const [repeat, setRepeat] = useState('');
+  const [understood, setUnderstood] = useState(!replacing);
+  const create = useMutation({
     mutationFn: async () => (await getCrypto(me.userId)).enableBackup(pass),
     onSuccess: () => {
       setPass('');
-      void backup.refetch();
+      setRepeat('');
+      onDone();
     },
   });
-  const restore = useMutation({ mutationFn: async () => (await getCrypto(me.userId)).restoreBackup(pass), onSuccess: () => setPass('') });
+  const short = pass.length > 0 && pass.length < MIN_PASSPHRASE;
+  const mismatch = repeat.length > 0 && repeat !== pass;
+  const valid = pass.length >= MIN_PASSPHRASE && repeat === pass && understood;
+  return (
+    <form
+      className="flex flex-col gap-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid) create.mutate();
+      }}
+    >
+      <input type="text" name="username" autoComplete="username" value={me.corporateId ?? ''} readOnly hidden />
+      {replacing && <p className="rounded-lg bg-surface-hover px-3 py-2 body-6">{t('settings.backupReplaceWarning')}</p>}
+      <Field label={t('settings.newPassphrase')} hint={t('settings.passphraseHint')} error={short ? t('settings.passphraseShort', { count: MIN_PASSPHRASE }) : undefined}>
+        {(id, d) => <Input id={id} aria-describedby={d} type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} />}
+      </Field>
+      <Field label={t('settings.repeatPassphrase')} error={mismatch ? t('settings.passphraseMismatch') : undefined}>
+        {(id, d) => <Input id={id} aria-describedby={d} type="password" autoComplete="new-password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />}
+      </Field>
+      {replacing && (
+        <label className="flex items-start gap-2 body-6">
+          <input type="checkbox" className="mt-1" checked={understood} onChange={(e) => setUnderstood(e.target.checked)} />
+          {t('settings.backupReplaceConfirm')}
+        </label>
+      )}
+      <Button type="submit" className="self-start" disabled={!valid} loading={create.isPending}>
+        {replacing ? t('settings.replaceBackup') : t('settings.enableBackup')}
+      </Button>
+      {create.isPending && <p className="caption-4 text-muted">{t('settings.backupWorking')}</p>}
+      {create.isError && <InlineError>{t('settings.backupFailed')}</InlineError>}
+    </form>
+  );
+}
+
+function RestoreForm({ onDone }: { onDone: (count: number) => void }) {
+  const { t } = useTranslation();
+  const me = useMe();
+  const [pass, setPass] = useState('');
+  const restore = useMutation({
+    mutationFn: async () => (await getCrypto(me.userId)).restoreBackup(pass),
+    onSuccess: (count) => {
+      setPass('');
+      onDone(count);
+    },
+  });
+  return (
+    <form
+      className="flex flex-col gap-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (pass) restore.mutate();
+      }}
+    >
+      <input type="text" name="username" autoComplete="username" value={me.corporateId ?? ''} readOnly hidden />
+      <Field label={t('settings.passphrase')}>
+        {(id) => <Input id={id} type="password" autoComplete="current-password" value={pass} onChange={(e) => setPass(e.target.value)} />}
+      </Field>
+      <Button type="submit" className="self-start" disabled={!pass} loading={restore.isPending}>
+        {t('settings.restoreBackup')}
+      </Button>
+      {restore.isPending && <p className="caption-4 text-muted">{t('settings.backupWorking')}</p>}
+      {restore.isError && <InlineError>{t(`settings.backupError.${failureOf(restore.error)}`)}</InlineError>}
+    </form>
+  );
+}
+
+export function E2eeCard() {
+  const { t } = useTranslation();
+  const me = useMe();
+  const qc = useQueryClient();
+  const [showNew, setShowNew] = useState(false);
+  const [restored, setRestored] = useState<number | null>(null);
+  const devices = useQuery({ queryKey: ['devices'], queryFn: () => api<{ id: string; label: string; createdAt: string; verifiedAt: string | null }[]>('/e2ee/devices') });
+  const status = useQuery({ queryKey: ['backup-status', me.userId], queryFn: async () => (await getCrypto(me.userId)).backupStatus() });
   const thisDevice = currentDeviceId(me.userId);
-  const valid = pass.length >= 12;
+  const refresh = () => {
+    setShowNew(false);
+    void status.refetch();
+    // Keys may have arrived: retry the messages this device could not decrypt.
+    void qc.invalidateQueries({ queryKey: ['plain'], predicate: (q) => q.state.status === 'error' });
+  };
+  const s = status.data;
   return (
     <Card icon={<ShieldCheck size={22} />} title={t('settings.e2ee')} hint={t('settings.e2eeHint')}>
-      {backup.data && (
-        <Badge tone="success" className="self-start">
-          {t('settings.backupOn')}
-        </Badge>
-      )}
-      <form className="flex flex-col gap-3" onSubmit={(e) => e.preventDefault()}>
-        <input type="text" name="username" autoComplete="username" value={me.corporateId ?? ''} readOnly hidden />
-        <Field label={t('settings.passphrase')} hint={t('settings.passphraseHint')}>
-          {(id, d) => <Input id={id} aria-describedby={d} type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} />}
-        </Field>
-        <div className="flex flex-wrap gap-2">
-          <Button disabled={!valid} loading={enable.isPending} onClick={() => enable.mutate()}>
-            {t('settings.enableBackup')}
-          </Button>
-          <Button variant="secondary" disabled={!valid || !backup.data} loading={restore.isPending} onClick={() => restore.mutate()}>
-            {t('settings.restoreBackup')}
-          </Button>
+      {status.isPending ? (
+        <Skeleton className="h-24" />
+      ) : status.isError || !s ? (
+        <InlineError>{t('settings.backupFailed')}</InlineError>
+      ) : (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1">
+            {s.active ? (
+              <Badge tone="success" className="self-start">
+                {t('settings.backupActive')}
+              </Badge>
+            ) : s.exists ? (
+              <Badge tone="accent" className="self-start">
+                {t('settings.backupNotHere')}
+              </Badge>
+            ) : (
+              <Badge className="self-start">{t('settings.backupNone')}</Badge>
+            )}
+            <p role="status" className="caption-4 text-muted">
+              {t('settings.keyCounts', { total: s.totalKeys, backedUp: s.active ? s.backedUpKeys : 0 })}
+            </p>
+            {restored !== null && <p role="status" className="caption-4 text-success">{t('settings.restored', { count: restored })}</p>}
+          </div>
+
+          {!s.exists && <NewBackupForm replacing={false} onDone={refresh} />}
+
+          {s.exists && !s.active && (
+            <>
+              <p className="body-6">{t('settings.restoreHint')}</p>
+              <RestoreForm
+                onDone={(n) => {
+                  setRestored(n);
+                  refresh();
+                }}
+              />
+            </>
+          )}
+
+          {s.exists && (
+            <div className="flex flex-col gap-3 border-t border-line pt-4">
+              <Button variant="secondary" size="sm" className="self-start" aria-expanded={showNew} onClick={() => setShowNew(!showNew)}>
+                {s.active ? t('settings.changePassphrase') : t('settings.forgotPassphrase')}
+              </Button>
+              {showNew && (
+                <>
+                  {!s.active && <p className="body-6">{t('settings.forgotHint', { count: s.totalKeys })}</p>}
+                  <NewBackupForm replacing onDone={refresh} />
+                </>
+              )}
+            </div>
+          )}
         </div>
-        {(enable.isError || restore.isError) && <InlineError>{t('app.error')}</InlineError>}
-        {restore.data !== undefined && <p role="status" className="caption-4 text-success">{t('settings.restored', { count: restore.data })}</p>}
-      </form>
+      )}
       <div className="flex flex-col gap-2">
         <h3 className="title-4">{t('settings.devices')}</h3>
         <ul className="flex flex-col gap-2">
