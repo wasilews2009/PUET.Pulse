@@ -28,7 +28,57 @@ function deviceLabel(): string {
   return `PUET.Pulse Web · ${browser}`;
 }
 
-async function create(userId: string, persona: string | null = null): Promise<PulseCryptoType> {
+const storeName = (userId: string) => `pulse-e2ee-${userId}`;
+
+/**
+ * The local store cannot be used with the registered device: it belongs to an
+ * older device id (the account in IndexedDB differs), or it was wiped while the
+ * device id stayed, so the server refuses new identity keys for that id.
+ */
+export const isUnusableStore = (e: unknown): boolean =>
+  e instanceof Error && /doesn't match the account|Device keys cannot change|keys\/upload failed with 400/.test(e.message);
+
+function deleteDatabase(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    const r = indexedDB.deleteDatabase(name);
+    r.onsuccess = r.onerror = r.onblocked = () => resolve();
+  });
+}
+
+/**
+ * Forgets this browser's E2EE device: retires it on the server, deletes its
+ * IndexedDB store and local ids. The next start registers a new device, which
+ * then restores history from the key backup. Keys held only by the old store are lost.
+ */
+async function forgetDevice(userId: string, persona: string | null): Promise<void> {
+  const headers = personaHeaders(persona);
+  const old = localStorage.getItem(deviceKey(userId));
+  if (old) await api(`/e2ee/devices/${encodeURIComponent(old)}`, { method: 'DELETE', headers }).catch(() => undefined);
+  for (const suffix of ['::matrix-sdk-crypto', '::matrix-sdk-crypto-meta']) await deleteDatabase(`${storeName(userId)}${suffix}`);
+  localStorage.removeItem(deviceKey(userId));
+  localStorage.removeItem(storeKey(userId));
+}
+
+async function create(userId: string, persona: string | null = null, retried = false): Promise<PulseCryptoType> {
+  try {
+    return await start(userId, persona);
+  } catch (e) {
+    if (retried || !isUnusableStore(e)) throw e;
+    // The old store is unreadable for this device anyway: start over with a new device.
+    await forgetDevice(userId, persona);
+    return create(userId, persona, true);
+  }
+}
+
+/** Manual "reset encryption on this device" from the settings. */
+export async function resetCrypto(userId: string): Promise<void> {
+  const p = current?.userId === userId ? current.crypto : null;
+  current = null;
+  if (p) await p.then((c) => c.close()).catch(() => undefined);
+  await forgetDevice(userId, null);
+}
+
+async function start(userId: string, persona: string | null): Promise<PulseCryptoType> {
   const { PulseCrypto, HttpTransport } = await import('@puet/e2ee');
   const headers = personaHeaders(persona);
   const who = await api<{ userId: string }>('/e2ee/whoami', { headers });
@@ -56,7 +106,7 @@ async function create(userId: string, persona: string | null = null): Promise<Pu
     serverName,
     deviceId,
     transport: new HttpTransport(API_BASE, deviceId, undefined, () => headers),
-    storeName: `pulse-e2ee-${userId}`,
+    storeName: storeName(userId),
     storePassphrase,
   });
 }

@@ -7,7 +7,7 @@ import { keys } from '../../api/queries';
 import type { Certificate, QuietHours } from '../../api/types';
 import { Badge, Button, cx, Field, InlineError, Input, Skeleton, Toggle, formatDateTime } from '../../components/ui';
 import { pick } from '../../i18n';
-import { currentDeviceId, getCrypto } from '../../e2ee/crypto';
+import { currentDeviceId, getCrypto, resetCrypto } from '../../e2ee/crypto';
 import { useMe } from '../../session/session';
 import { useTheme, type ThemeChoice } from '../../theme/theme';
 import { LanguageSwitch } from '../shell/LanguageSwitch';
@@ -270,13 +270,27 @@ export function E2eeCard() {
     // Keys may have arrived: retry the messages this device could not decrypt.
     void qc.invalidateQueries({ queryKey: ['plain'], predicate: (q) => q.state.status === 'error' });
   };
+  const reset = useMutation({
+    mutationFn: () => resetCrypto(me.userId),
+    onSettled: () => {
+      void devices.refetch();
+      refresh();
+    },
+  });
   const s = status.data;
+  const reason = status.error instanceof Error ? status.error.message.slice(0, 160) : '';
   return (
     <Card icon={<ShieldCheck size={22} />} title={t('settings.e2ee')} hint={t('settings.e2eeHint')}>
       {status.isPending ? (
         <Skeleton className="h-24" />
       ) : status.isError || !s ? (
-        <InlineError>{t('settings.backupFailed')}</InlineError>
+        <div className="flex flex-col gap-3">
+          <InlineError>{t('settings.cryptoFailed', { reason })}</InlineError>
+          <p className="body-6">{t('settings.resetDeviceHint')}</p>
+          <Button variant="danger" className="self-start" loading={reset.isPending} onClick={() => reset.mutate()}>
+            {t('settings.resetDevice')}
+          </Button>
+        </div>
       ) : (
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-1">

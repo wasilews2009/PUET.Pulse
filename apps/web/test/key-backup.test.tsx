@@ -15,15 +15,23 @@ const enableBackup = vi.fn(async () => '2');
 const restoreBackup = vi.fn(async (_: string): Promise<number> => {
   throw new BackupError('wrong_passphrase', 'Wrong passphrase or damaged backup');
 });
+let startError: Error | null = null;
+const resetCrypto = vi.fn(async () => {
+  startError = null;
+});
 vi.mock('../src/e2ee/crypto', () => ({
-  getCrypto: async () => ({ backupStatus: async () => status, enableBackup, restoreBackup }),
+  getCrypto: async () => {
+    if (startError) throw startError;
+    return { backupStatus: async () => status, enableBackup, restoreBackup };
+  },
+  resetCrypto,
   currentDeviceId: () => null,
 }));
 
 const { E2eeCard } = await import('../src/features/settings/SettingsPage');
 const show = () =>
   render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <E2eeCard />
     </QueryClientProvider>,
   );
@@ -69,5 +77,15 @@ describe('key backup settings', () => {
     expect(screen.getByText('Потрібно щонайменше 12 символів.')).toBeTruthy();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect((screen.getByRole('button', { name: 'Увімкнути резервну копію' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('a device whose encryption does not start shows the reason and can be reset', async () => {
+    startError = new Error("the account in the store doesn't match the account in the constructor");
+    status = { exists: true, active: false, totalKeys: 0, backedUpKeys: 0 };
+    show();
+    expect(await screen.findByText(/doesn't match the account/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Скинути шифрування на цьому пристрої' }));
+    await waitFor(() => expect(resetCrypto).toHaveBeenCalled());
+    expect(await screen.findByRole('button', { name: 'Відновити з резервної копії' })).toBeTruthy();
   });
 });
